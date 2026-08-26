@@ -1,7 +1,7 @@
 ---
 name: equity-deep-research
 description: 当用户需要对上市公司（A股/港股/美股等全球市场）进行深度研究、分析公司基本面、撰写投研素材时使用。iFinD MCP 已覆盖全球上市公司结构化数据。触发场景包括："深度研究 XX公司"、"分析一下 XX股票"、"帮我做 XX公司的深度分析"、"XX公司值不值得研究"、"写一份 XX公司的研究报告"、"看看茅台"、"研究一下宁德时代"、"帮我做某公司的基本面分析"、"这家公司怎么样"、"出一份投研报告"。即使用户没有明确说"深度研究"，只要要求对公司做多维度基本面分析，都应触发。
-version: v2.13
+version: v2.14
 ---
 
 > 版本历史见 [CHANGELOG.md](CHANGELOG.md)
@@ -10,7 +10,7 @@ version: v2.13
 
 ## 概述
 
-对上市公司（A 股/港股/美股等全球市场）进行结构化深度研究，输出 9 段投研素材包。框架本身与数据源无关，优先使用 iFinD MCP 获取结构化财务与量化数据（已覆盖全球上市公司），用 AlphaClaw 获取定性分析（研报/纪要/公告）。
+对上市公司（A 股/港股/美股等全球市场）进行结构化深度研究，输出 9 段投研素材包。框架本身与数据源无关，优先使用 iFinD MCP 获取结构化财务与量化数据：A 股走 `hexin-ifind-ds-stock-mcp`，港美股走 `hexin-ifind-ds-global-stock-mcp`；用 AlphaClaw 获取定性分析（研报/纪要/公告）。
 
 **执行模式**：两步确认 — 预研后先输出轻量框架请你确认，再深度写报告。确认后根据体量自动选择单 agent 或 3 簇并行写作。
 
@@ -18,7 +18,7 @@ version: v2.13
 
 | # | 规则 | 说明 |
 |---|------|------|
-| 1 | **并行** | Step 2 的 13 条数据命令、Step 4b 的 3 个段簇 sub-agent，必须在同一条消息中并行发起；4b 子 agent 必须通过磁盘文件（非 submit_section）交付段内容 |
+| 1 | **并行** | Step 2 的数据命令（A股 13 条 / 港美股 11 条）、Step 4b 的 3 个段簇 sub-agent，必须在同一条消息中并行发起；4b 子 agent 必须通过磁盘文件（非 submit_section）交付段内容 |
 | 2 | **确认** | Step 3 预研框架 + 用户确认不允许跳过（用户说"直接出报告"例外） |
 | 3 | **溯源** | 每条结论标注三要素：证据等级（F1/F2/M1/C1/H1）+ 来源工具/文件 + 数据时间 |
 | 4 | **分工** | 编排模式下主 agent 定首席论点 + 段级论点，sub-agent 写段正文，禁止主 agent 越权写段 1-7 |
@@ -115,10 +115,13 @@ version: v2.13
 
 | 数据类型 | 工具 | 调用方式 |
 |---------|------|---------|
-| 结构化财务、估值、风险、股权、事件、行情 | `hexin-ifind-ds-stock-mcp.*` | `mcporter call tool="hexin-ifind-ds-stock-mcp.<方法>"` |
+| 结构化财务、估值、风险、股权、事件、行情（**A股**） | `hexin-ifind-ds-stock-mcp.*` | `mcporter call tool="hexin-ifind-ds-stock-mcp.<方法>"` |
+| 结构化财务、行情、事件（**港美股**） | `hexin-ifind-ds-global-stock-mcp.*` | `mcporter call tool="hexin-ifind-ds-global-stock-mcp.<方法>"` |
 | 行业宏观（产销量/价格） | `hexin-ifind-ds-edb-mcp.*` | `mcporter call tool="hexin-ifind-ds-edb-mcp.<方法>"` |
 | 新闻、公告 | `hexin-ifind-ds-news-mcp.*` | `mcporter call tool="hexin-ifind-ds-news-mcp.<方法>"` |
 | 研报观点、纪要、公告原文 | `search_finance_reports`（AlphaClaw） | 直接调用 |
+
+**港美股数据源**：`hexin-ifind-ds-global-stock-mcp` 提供 4 个方法——`global_stock_profile`（基本资料/股本/股东）、`global_stock_financial`（财务/估值/盈利预测）、`global_stock_quotes`（行情/技术指标/风险指标 Beta/夏普/波动率）、`global_stock_events`（IPO/回购/分红/ESG）。研究标的为港股/美股时，iFinD 股票数据全部改走该服务器。
 
 **禁止**：用 AlphaClaw 定量查询替代 iFinD 获取结构化数据。
 
@@ -149,7 +152,7 @@ version: v2.13
 > **执行前**：读取 `references/data-commands.md` 获取 iFinD bash 命令模板和 AlphaClaw 参数表。
 > 数据源不确定时 → 读取 `references/quick-ref.md` 的"工具快速参考"表。
 
-**同时在同一条消息中并行执行所有以下命令**。将 `<公司名>`、`<今日日期>`、`<近3个月日期>` 替换为实际值后，在 `D:\Alphaclaw\` 目录下执行 `references/data-commands.md` 中的全部命令模板：iFinD 股票数据 7 条 + iFinD 新闻 2 条 + 趋势新闻 1 条 + AlphaClaw 定性分析 4 条，共 13 条并行发出。
+**同时在同一条消息中并行执行所有以下命令**。将 `<公司名>`、`<今日日期>`、`<近3个月日期>` 替换为实际值后，在 `D:\Alphaclaw\` 目录下执行 `references/data-commands.md` 中的全部命令模板。iFinD 股票数据按标的所属市场选择：**A股 6 条**（`hexin-ifind-ds-stock-mcp`）或 **港美股 4 条**（`hexin-ifind-ds-global-stock-mcp`），外加 iFinD 新闻 2 条 + 趋势新闻 1 条 + AlphaClaw 定性分析 4 条，A 股场景共 13 条、港美股场景共 11 条并行发出。
 
 > **数据优先级说明**：P0 = 缺失则报告无法完成；P1 = 重要增强；P2 = 有则更好。
 

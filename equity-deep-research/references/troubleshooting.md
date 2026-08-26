@@ -17,6 +17,8 @@
 | `get_risk_indicators` Beta/波动率缺失 | 上市时间不足1年 | 用同行业可比公司均值替代（标注"参考值，非实际数据"） |
 | `get_stock_shareholders` 北向/机构数据为空 | 非陆股通标的或无机构覆盖 | 段5 注明"非陆股通标的"或"暂无机构覆盖数据" |
 | `get_edb_data` 行业数据缺失 | 行业不在数据库覆盖范围 | 降级到 AlphaClaw `websearch` 搜索行业报告 |
+| `global_stock_*` 返回空 | 港美股证券代码格式错误或数据库无覆盖 | 1. 用 `global_stock_profile` 验证代码（如 `AAPL.O`、`00700.HK`）2. 降级到 AlphaClaw `query_finance_data` 3. 仍无则标注 `[需补]` |
+| `global_stock_quotes` 报错或返回异常 | 查询用了动态相对日期（如"过去20个交易日"） | 必须改用具体起止日期（如 `20260617-20260717`） |
 
 ### iFinD 工具调用失败（非返回空）
 

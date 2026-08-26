@@ -41,11 +41,11 @@
 
 ---
 
-## 第二步全部命令（13条，mcporter call 格式）
+## 第二步全部命令（A股 13 条 / 港美股 11 条，mcporter call 格式）
 
-将 `<公司名>`、`<今日日期>`、`<近3个月日期>` 替换为实际值后，在同一条消息中全部并行发出。注意：第1条 `get_stock_info` 已合并基本信息 + 行情快照，共 13 条。
+将 `<公司名>`、`<今日日期>`、`<近3个月日期>` 替换为实际值后，在同一条消息中全部并行发出。注意：第1条 `get_stock_info` 已合并基本信息 + 行情快照（A股共 13 条）；研究标的为港股/美股时，用下方"iFinD 港美股数据"4 条替代"iFinD 股票数据"6 条（共 11 条）。
 
-### iFinD 股票数据（6条，mcporter call）
+### iFinD 股票数据（A股 6条，mcporter call）
 
 | # | mcporter call | 用途 |
 |---|-------------|------|
@@ -55,6 +55,18 @@
 | 4 | `mcporter call tool="hexin-ifind-ds-stock-mcp.get_stock_shareholders" args={"query":"<公司名> 十大股东 北向持股 机构持股"}` | 股权结构 |
 | 5 | `mcporter call tool="hexin-ifind-ds-stock-mcp.get_risk_indicators" args={"query":"<公司名> Beta 波动率 夏普比率"}` | 风险指标 |
 | 6 | `mcporter call tool="hexin-ifind-ds-stock-mcp.get_stock_events" args={"query":"<公司名> 分红 回购 增减持 股权激励"}` | 重大事件 |
+
+### iFinD 港美股数据（4条，mcporter call）— 研究标的为港股/美股时替代上面 6 条
+
+> 服务器：`hexin-ifind-ds-global-stock-mcp`。4 个方法覆盖基本资料/股本股东、财务/估值/盈利预测、行情/技术/风险指标、IPO/回购/分红/ESG。
+> ⚠️ `global_stock_quotes` 涉及时间序列的请求必须注明起止日期（如 `20260617-20260717`），不要用"过去20个交易日"等动态相对日期。
+
+| # | mcporter call | 用途 |
+|---|-------------|------|
+| G1 | `mcporter call tool="hexin-ifind-ds-global-stock-mcp.global_stock_profile" args={"query":"<公司名> 所属行业 上市日期 股本结构 股东结构"}` | 基本资料 + 股本/股东 |
+| G2 | `mcporter call tool="hexin-ifind-ds-global-stock-mcp.global_stock_financial" args={"query":"<公司名> <报告期> 营收 净利润 毛利率 ROE 估值"}` | 财务 + 估值/盈利预测 |
+| G3 | `mcporter call tool="hexin-ifind-ds-global-stock-mcp.global_stock_quotes" args={"query":"<公司名> 行情 涨跌幅 市值 Beta 波动率 夏普比率"}` | 行情 + 技术/风险指标 |
+| G4 | `mcporter call tool="hexin-ifind-ds-global-stock-mcp.global_stock_events" args={"query":"<公司名> IPO 回购 分红 ESG"}` | 重大事件 |
 
 ### iFinD 新闻公告（2条，mcporter call）
 
@@ -112,7 +124,8 @@ python "C:\Users\Jonathan Jin\.alphaclaw\skills\iFinD-Finance-Data\call.py" news
 |------|-------------|--------|
 | 行业宏观数据 | `mcporter call tool="hexin-ifind-ds-edb-mcp.get_edb_data" args={"query":"<公司所属行业> 产销量 价格指数 市场规模"}` | P1 |
 | 可比公司批量财务 | `mcporter call tool="hexin-ifind-ds-stock-mcp.get_stock_financials" args={"query":"<可比A> <可比B> <可比C> 2025年报 营收 净利润 ROE PE PB"}` | P0 |
-| 证券代码搜索 | `mcporter call tool="hexin-ifind-ds-stock-mcp.search_stocks" args={"query":"<公司名称>"}` | P0 |
+| 证券代码搜索（A股） | `mcporter call tool="hexin-ifind-ds-stock-mcp.search_stocks" args={"query":"<公司名称>"}` | P0 |
+| 港美股可比公司批量财务 | `mcporter call tool="hexin-ifind-ds-global-stock-mcp.global_stock_financial" args={"query":"<可比A> <可比B> <可比C> <报告期> 营收 净利润 ROE PE PB"}` | P0 |
 
 ---
 
@@ -120,6 +133,6 @@ python "C:\Users\Jonathan Jin\.alphaclaw\skills\iFinD-Finance-Data\call.py" news
 
 | 优先级 | 含义 | 命令范围 |
 |-------|------|---------|
-| P0 | 缺失则报告无法完成 | 财务数据（6条）+ 新闻（2条）+ 研报观点（#10, #11） |
+| P0 | 缺失则报告无法完成 | A股财务（6条）/ 港美股财务（G1-G4）+ 新闻（2条）+ 研报观点（#10, #11） |
 | P1 | 重要增强 | 行业宏观 + 卖方盈利预测 + 公告全文 |
 | P2 | 有则更好 | 行情数据（已包含在 stock info 中） |

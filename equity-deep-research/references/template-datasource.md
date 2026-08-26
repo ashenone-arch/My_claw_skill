@@ -27,6 +27,22 @@
 | 段8 | `get_stock_financials`（分红）+ `get_stock_events` + `search_notice` | `search_finance_reports`（公告:财务经营报告） | P0 |
 | 段9 | 基于前 8 段缺失判断 | 基于前 8 段缺失判断 | — |
 
+**港美股标的（港股/美股）数据源映射**：上表中 A 股 iFinD 工具替换为 `hexin-ifind-ds-global-stock-mcp` 对应方法——
+
+| 段落 | 港美股 iFinD 方法（替换 A 股工具） |
+|------|--------------------------------|
+| 段1 | `global_stock_profile`（行业/上市日期）+ `global_stock_quotes`（市值） |
+| 段2 | `global_stock_financial`（主营拆解） |
+| 段3 | `global_stock_financial` + `global_stock_profile`（股东结构）+ `global_stock_quotes` |
+| 段4 | `global_stock_financial`（利润表 + 盈利预测指标） |
+| 段5 | `global_stock_profile`（股本股东）+ `global_stock_quotes`（Beta/波动率）+ `global_stock_events` |
+| 段6 | `global_stock_quotes` + `global_stock_profile` + `search_news` |
+| 段7 | `global_stock_financial`（批量）+ `global_stock_quotes`（风险指标） |
+| 段8 | `global_stock_financial`（分红）+ `global_stock_events` + `search_notice` |
+| 段9 | 基于前 8 段缺失判断 |
+
+> ⚠️ `global_stock_quotes` 时间序列请求必须注明起止日期（如 `20260617-20260717`），不用"过去20个交易日"等动态相对日期。
+
 ---
 
 ## 证据等级表

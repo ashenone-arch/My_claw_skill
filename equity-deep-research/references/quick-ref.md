@@ -15,6 +15,10 @@
 | 研究需求 | 优先工具 | 备选工具 | 数据优先级 |
 |---------|---------|---------|-----------|
 | 公司财务数据（利润表/资产负债/比率） | `hexin-ifind-ds-stock-mcp.get_stock_financials` | AlphaClaw `query_finance_data` | P0 |
+| 港美股财务/估值/盈利预测 | `hexin-ifind-ds-global-stock-mcp.global_stock_financial` | — | P0 |
+| 港美股基本资料（行业/股本/股东） | `hexin-ifind-ds-global-stock-mcp.global_stock_profile` | — | P0 |
+| 港美股行情/风险指标（Beta/波动率/夏普） | `hexin-ifind-ds-global-stock-mcp.global_stock_quotes` | — | P1 |
+| 港美股事件（IPO/回购/分红/ESG） | `hexin-ifind-ds-global-stock-mcp.global_stock_events` | — | P1 |
 | 预测数据（FY1-FY3 净利润/EPS/PE/ROE） | `hexin-ifind-ds-stock-mcp.get_stock_financials` | — | P0 |
 | 分红进度（预案公告日/派息日） | `hexin-ifind-ds-stock-mcp.get_stock_events` | — | P1 |
 | 公司基本概况（行业/主营/TTM摘要） | `hexin-ifind-ds-stock-mcp.get_stock_summary` | — | P0 |
@@ -39,12 +43,13 @@
 
 | 数据类型 | 负责方 | 说明 |
 |---------|-------|------|
-| 结构化财务、估值、风险、ESG、股权、事件、行情 | `hexin-ifind-ds-stock-mcp.*` | 全量覆盖 AlphaClaw 定量查询 |
+| 结构化财务、估值、风险、ESG、股权、事件、行情（A股） | `hexin-ifind-ds-stock-mcp.*` | 全量覆盖 AlphaClaw 定量查询 |
+| 结构化财务、行情、事件（港美股） | `hexin-ifind-ds-global-stock-mcp.*` | 港美股专用：profile/financial/quotes/events |
 | 行业宏观（产销量/价格） | `hexin-ifind-ds-edb-mcp.get_edb_data` | — |
 | 新闻、公告 | `hexin-ifind-ds-news-mcp.*` | 时效性优于 AlphaClaw 研报库 |
 | 研报观点、纪要、公告原文 | `search_finance_reports`（AlphaClaw） | iFinD 不覆盖卖方观点 |
 
-**原则**：`hexin-ifind-ds-stock-mcp` 能查的结构化数据，优先用它，不走 AlphaClaw 定量查询。`hexin-ifind-ds-news-mcp` 查新闻/公告时效性更强。AlphaClaw 专责定性内容（研报/纪要/公告观点）。
+**原则**：A 股结构化数据用 `hexin-ifind-ds-stock-mcp`，港美股结构化数据用 `hexin-ifind-ds-global-stock-mcp`，不走 AlphaClaw 定量查询。`hexin-ifind-ds-news-mcp` 查新闻/公告时效性更强。AlphaClaw 专责定性内容（研报/纪要/公告观点）。
 
 ---
 
@@ -98,10 +103,11 @@ A：
 3. 若 sub-agent 在正文中推翻了论点（基于数据发现），这是有价值的信号——主 agent 应在 4c 更新首席论点
 
 ### Q8：用户要求覆盖港股/美股怎么办？
-A：本框架专为 A 股设计。
-1. 判断公司是否在 A 股上市（创业板/科创板/主板/北交所）
-2. 若为港股/美股，提示用户"本框架为 A 股设计，可改用 `ae:company-one-pager` 处理港美股"
-3. 港股可尝试用 iFinD 的港股数据（`search_stocks` 支持港股），但输出格式仍按 9 段结构
+A：本框架已支持全球市场。
+1. 判断公司所属市场：A 股 → `hexin-ifind-ds-stock-mcp`；港股/美股 → `hexin-ifind-ds-global-stock-mcp`
+2. 港美股结构化数据用 4 个方法：`global_stock_profile`（基本资料/股本/股东）、`global_stock_financial`（财务/估值/盈利预测）、`global_stock_quotes`（行情/风险指标）、`global_stock_events`（IPO/回购/分红/ESG）
+3. `global_stock_quotes` 时间序列请求必须注明起止日期（如 `20260617-20260717`），不用动态相对日期
+4. 研报/纪要仍走 AlphaClaw `search_finance_reports`（港美股标的用"海外研报"类型），输出格式仍按 9 段结构
 
 ---
 
@@ -109,7 +115,7 @@ A：本框架专为 A 股设计。
 
 | 场景 | 行动 | Agent |
 |------|------|-------|
-| Step 2 并行取数（13条） | 同一条消息中全部并行发出 | mcporter call × 9 + search_finance_reports × 4 |
+| Step 2 并行取数（A股13条/港美股11条） | 同一条消息中全部并行发出 | mcporter call × 9（港美股 × 7）+ search_finance_reports × 4 |
 | Step 3.5 MECE验证 | 主 agent 自检，三维度逐项打勾，输出验证报告 | 主 agent |
 | Step 3.5 第二轮（如 ❌ ≥ 3） | 修正后向用户确认修改方向，不阻塞则直接进入Step 4 | 主 agent |
 | Step 4b 段簇A（段1-4 基本面链） | task(make-report, mode="subtopic")，自读 template-cluster-A.md | make-report(subtopic) |

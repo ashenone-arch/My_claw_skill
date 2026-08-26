@@ -1,5 +1,6 @@
 # equity-deep-research 版本历史
 
+- **v2.14**：港美股数据源接入 `hexin-ifind-ds-global-stock-mcp`。新增 4 个港美股方法（global_stock_profile / global_stock_financial / global_stock_quotes / global_stock_events）的命令模板与路由规则：研究标的为港股/美股时，iFinD 股票数据由 A 股 6 条改为港美股 4 条（Step 2 共 11 条）；SKILL.md 数据源分工、quick-ref.md 工具参考/Q8、data-commands.md、troubleshooting.md 同步更新。
 - **v2.13**：修正适用范围描述，从"A 股上市公司"扩展为"A 股/港股/美股等全球上市公司"。明确 iFinD MCP 已覆盖全球上市公司结构化数据（非仅限 A 股）。更新 SKILL.md 概述和 description 字段。
 - **v2.12**：段2 新增预测变动追踪（上期预测 vs 本期预测 vs 实际）；段4 新增核心假设敏感性矩阵（前5大敏感变量、偏离幅度、净利润影响、敏感度排名）；段7 安全边际分位新增趋势方向判断（持续上行/下行/低位震荡/高位钝化）；段7 新增估值偏差归因子节（PE溢价分解为增速差异+ROE差异+不可解释残差）。方法论借鉴 CICC 投研工具 Skill 的敏感性分析、偏差归因和历史分位趋势框架。
 - **v2.11**：修复编排模式 4b→4c 数据流断裂。4b 子 agent 必须用 write 写入磁盘文件；失败时重试子 agent（非主 agent 接管）。
