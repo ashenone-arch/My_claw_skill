@@ -1,7 +1,7 @@
 ---
 name: fact-hub-sync
-version: "3.3"
-description: "Fact Hub 知识库双向同步工具，支持本地↔云端双向同步。v3.3 新增 .syncstate.json 远程变更哨兵机制，解决多终端并行同步时增量检测漏同步问题。v3.2 自动从系统环境提取 Python 绝对路径。支持 sync/push/pull 三种模式。配置通过本地 github-config.json 管理，不上传公开仓库。"
+version: "3.5"
+description: "Fact Hub 知识库双向同步工具，支持本地↔云端双向同步。v3.5 修复 log.md 一致时的本地修改漏推（改为快照逐文件裁定 + 告警）。v3.4 修复删除检测失效缺陷（本地删除不再被拉回，--allow-delete 真正生效）并修复增量模式重复拉取。v3.3 新增 .syncstate.json 远程变更哨兵机制。v3.2 自动从系统环境提取 Python 绝对路径。支持 sync/push/pull 三种模式。配置通过本地 github-config.json 管理，不上传公开仓库。"
 ---
 
 # Fact Hub 同步工具
@@ -16,6 +16,8 @@ description: "Fact Hub 知识库双向同步工具，支持本地↔云端双向
 3. 在用户确认后执行同步（如有需要确认的操作）
 
 你不需要理解 sync.py 的内部实现，**不允许编写任何新代码**。
+
+> **规则适用范围**：以上"操作员"约束适用于**执行同步任务**时。若用户明确要求**修改 fact-hub-sync 本身**（改脚本、改文档、修 bug、优化触发条件），那属于 skill 维护而非同步执行，不在本约束覆盖范围内。
 
 ## 最高优先级铁律
 
@@ -40,8 +42,8 @@ description: "Fact Hub 知识库双向同步工具，支持本地↔云端双向
 核心机制：
 - 本地独有 → 推送到远程
 - 远程独有 → 下载到本地
-- 两边都有、hash 不同 → 比较 log.md 最新日志时间裁定方向
-- 远程有、本地已删除 → 默认不删除远程（安全保护），需用户确认
+- 两边都有、hash 不同 → 比较 log.md 最新日志时间裁定方向；**两边 log.md 字节级一致时**不再全跳过，而是逐文件用 `.syncstate` 快照裁定（快照 blob == 当前远程 blob → 远程未变、本地是唯一修改方 → 推送；否则跳过并**告警**）
+- 远程有、本地已删除 → 用 .syncstate 快照识别：默认既不删除远程、也不拉回本地，仅列入待确认；加 `--allow-delete` 才真正删除远程文件
 - 两边一致 → 跳过
 
 所有敏感配置存储在 `github-config.json` 中，该文件被 `.gitignore` 保护，不会被推送到 GitHub。
@@ -108,9 +110,14 @@ sync.py 内部自动完成增量检测——通过 `.syncstate.json` 判断远�
 - `--mode sync`（默认）：双向同步，log.md 裁定冲突方向
 - `--mode push`：仅本地 → 远程
 - `--mode pull`：仅远程 → 本地
+- `--allow-delete`（可选）：**删除类操作必须显式加此参数**。用于把"本地已删除"的文件从远程一并删除。不加时这类文件只在 SUMMARY 中报告、完全不动远程（本地的删除会保留，不会被拉回）。`--mode pull` 下永不删除远程。
 - `--files`（可选）：逗号分隔的本地变更文件列表。sync.py 仅在本地变更检查阶段使用此列表（跳过明确没变的文件），远程变更检测由 `.syncstate.json` 独立完成。不传此参数时回退全量扫描。
 
-> **增量原理（v3.3）**：sync.py 读取知识库根目录的 `.syncstate.json`（上次同步时的远程 tree SHA + 文件 blob SHA 快照），与当前远程 tree SHA 对比。若远程 tree SHA 未变 → 仅扫描本地变更文件；若远程 tree SHA 变化 → 自动从快照中 diff 出远程变更文件加入扫描列表。两终端场景下，终端B 的 sync 会检测到终端A 推送导致的 tree SHA 变化并精准拉取差异文件。
+> **增量原理（v3.4）**：sync.py 读取知识库根目录的 `.syncstate.json`（上次同步时的远程 tree SHA + 文件 blob SHA 快照），与当前远程 tree SHA 对比。若远程 tree SHA 未变 → 仅扫描本地变更文件；若远程 tree SHA 变化 → 自动从快照中 diff 出远程变更文件加入扫描列表。两终端场景下，终端B 的 sync 会检测到终端A 推送导致的 tree SHA 变化并精准拉取差异文件。
+>
+> **同一份快照同时用于本地删除检测**：快照中有、本地已不存在、且远程仍存在的文件被判定为"本地删除"，这类文件**既不拉回本地、也不计入远程独有**；只有加 `--allow-delete` 才会把它们从远程删除。
+>
+> **冲突逐文件裁定（v3.5）**：两边 log.md 字节级一致时，sync.py 不再把冲突无差别跳过，而是逐文件比较 `.syncstate` 快照与当前远程 blob——相等即判定"远程自上次同步未变、本地是唯一修改方"并推送；无法判定（远程也变过或无快照）则跳过，并在 SUMMARY 打印 `WARNING: N file(s) NOT pushed`、在结果 JSON 的 `not_pushed_log_unchanged` 中列出。**看到该告警时应补写 log.md 后重新同步。**
 
 ### 第三步：报告结果
 
@@ -143,6 +150,9 @@ sync.py 内部自动完成增量检测——通过 `.syncstate.json` 判断远�
 | 时间戳取最后一条导致方向反向 | 旧版用 `matches[-1]` 取最后匹配，历史日志在末尾时取到最旧时间 | 已修复为 `max(timestamps)`，取最新时间 |
 | git push 与 sync.py 混用导致分叉 | sync.py 通过 API 直接推送绕过 git，事后手动 git push 导致历史分叉 | 统一用 sync.py 管理同步，避免混用 git push |
 | 多终端增量漏同步（v3.1 致命缺陷） | v3.1 增量仅依赖本地 log.md 提取变更文件，终端A 的变更记录不在终端B 的 log.md 中，导致终端B sync 时远程文件被"假定一致跳过"而漏拉取 | v3.3 新增 .syncstate.json 远程 tree SHA 哨兵 + 文件 blob 快照 diff，两终端并行同步时自动检测远程变更 |
+| 本地删除被静默拉回（v2.0 起潜伏 2.3 年） | `remote_deleted_locally` 只被初始化、**从未被赋值**，DELETE 分支为死代码：`--allow-delete` 成为空操作；同时"本地已删除"的文件被归入 `remote_only` 并被重新拉回本地，使本地删除永远无法生效。典型表现：删除重复目录后，每次同步都把目录重建回来 | 删除检测必须以 `.syncstate` 快照为基准；被判为"本地删除"的文件必须**从 `remote_only` 中排除**。v2.3 修复 |
+| 本地修改被静默跳过（v1.3 起潜伏） | 两边 log.md 字节级一致时，v1.3 的快速路径把**全部冲突**无差别跳过。而"修改已有文件"必然被归为 conflict（只有远程不存在的文件才算 `local_only`），因此任何未伴随 log.md 更新的本地修改都不会被推送，且只要 log.md 不变就不会自动补推。实测事故：目录合并改了 4 个文件但未写日志 → `treating 4 conflicts as skipped` → PUSH 0 | log.md 一致**不等于**双方文件一致，必须逐文件判定。v2.4 改为快照逐文件裁定 + 显式告警 |
+| 增量模式重复拉取（v2.2 起潜伏） | 增量扫描时 `local_files` 只是子集，却用 `path not in local_files` 判定"远程独有"，导致未纳入扫描的远程文件被全部误判并重复拉回（会覆盖本地尚未推送的编辑） | 增量模式下只有"不在快照中"的远程文件才算新文件（快照中已有的一定会被 effective_filter 覆盖扫描）。v2.3 修复 |
 
 ## 文件清单
 
@@ -154,6 +164,6 @@ fact-hub-sync/
 ├── github-config.json         # 本地配置（含 Token，不可公开）
 ├── CHANGELOG.md               # 版本历史
 └── scripts/
-    ├── sync.py                # 双向同步脚本（v2.2，推荐）
+    ├── sync.py                # 双向同步脚本（v2.4，推荐）
     └── push.py                # 旧版推送脚本（向后兼容）
 ```

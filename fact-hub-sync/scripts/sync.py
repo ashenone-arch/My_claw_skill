@@ -1,11 +1,27 @@
-""" sync.py - Fact Hub 双向同步脚本 v2.2
+""" sync.py - Fact Hub 双向同步脚本 v2.4
 
 增量策略：Git blob SHA 对比（0 API 调用）+ log.md 优先裁定方向：
   - 本地独有 → 推送到远程
   - 远程独有 → 下载到本地
-  - 远程有、本地已删除 → 标记为待确认，默认不删除远程（需 --allow-delete）
+  - 远程有、本地已删除 → 用 .syncstate 快照识别；默认既不删除远程、也不拉回本地，
+    仅列入待确认；加 --allow-delete 才真正删除远程文件
   - 两边都有、blob SHA 不同 → 比较 log.md 最新日志时间（取所有时间戳中的最大值），更新者覆盖旧者
+    · log.md 字节级一致时不再无差别跳过，而是逐文件用 .syncstate 快照裁定：
+      快照 blob == 当前远程 blob → 远程自上次同步未变、本地是唯一修改方 → 推送；
+      否则无法判定 → 跳过，并在 SUMMARY 与结果 JSON 中显式告警
   - log.md 不存在时 → 回退到逐文件 commit 时间比较
+
+v2.4 (2026-09-14): 修复 log.md 一致时的"本地修改漏推"缺陷。v1.3 起的快速路径在两边
+log.md 字节级一致时把全部冲突无差别跳过；而"修改已有文件"必然被归为 conflict（只有
+远程不存在的文件才算 local_only），因此任何未伴随 log.md 更新的本地修改都会被静默跳过，
+且只要 log.md 不变就不会自动补推。实测事故：目录合并改了 4 个文件但未写日志 →
+"treating 4 conflicts as skipped" → PUSH 0。v2.4 改为快照逐文件裁定 + 显式告警。
+
+v2.3 (2026-09-14): 修复自 v2.0 起即存在的"删除检测"失效缺陷。原实现中
+remote_deleted_locally 只被初始化、从未被赋值，DELETE 分支为死代码，后果有二：
+(1) --allow-delete 是空操作；(2) 本地已删除的文件被归入 remote_only 并被重新拉回本地，
+使"本地删除"永远无法生效。v2.3 改为用 .syncstate 快照 + 本地路径清单识别本地删除，
+把这类文件从 remote_only 中排除，并新增远程删除 API 调用。
 
 v2.2 (2026-06-24): 新增 .syncstate.json 远程变更哨兵机制，解决多终端并行同步场景下
 增量检测漏同步问题。每次 sync 后保存远程 tree SHA + 本地 blob SHA 快照；下次 sync 时
@@ -42,7 +58,7 @@ def build_ssl_ctx():
             opts.verify_mode = ssl.CERT_NONE
             test_req = urllib.request.Request(
                 'https://api.github.com/zen',
-                headers={'User-Agent': 'AlphaClaw-FactHubSync/2.2'}
+                headers={'User-Agent': 'AlphaClaw-FactHubSync/2.4'}
             )
             urllib.request.urlopen(test_req, timeout=5, context=opts)
             return opts
@@ -57,7 +73,7 @@ def api_get(url, token):
     req = urllib.request.Request(url)
     req.add_header('Authorization', f'Bearer {token}')
     req.add_header('Accept', 'application/vnd.github.v3+json')
-    req.add_header('User-Agent', 'AlphaClaw-FactHubSync/2.2')
+    req.add_header('User-Agent', 'AlphaClaw-FactHubSync/2.4')
     kw = {'timeout': 30}
     if _CTX:
         kw['context'] = _CTX
@@ -70,7 +86,7 @@ def api_put(url, token, payload):
     req = urllib.request.Request(url, data=data)
     req.add_header('Authorization', f'Bearer {token}')
     req.add_header('Content-Type', 'application/json')
-    req.add_header('User-Agent', 'AlphaClaw-FactHubSync/2.2')
+    req.add_header('User-Agent', 'AlphaClaw-FactHubSync/2.4')
     req.get_method = lambda: 'PUT'
     kw = {'timeout': 30}
     if _CTX:
@@ -78,6 +94,28 @@ def api_put(url, token, payload):
     try:
         with urllib.request.urlopen(req, **kw) as r:
             return True, json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        body = e.read().decode('utf-8', errors='replace')[:300]
+        return False, f"HTTP {e.code} | {body}"
+    except Exception as e:
+        return False, str(e)
+
+
+def api_delete(url, token, payload):
+    """GitHub Contents API 的 DELETE 调用（删除远程文件）"""
+    data = json.dumps(payload, ensure_ascii=False).encode('utf-8')
+    req = urllib.request.Request(url, data=data)
+    req.add_header('Authorization', f'Bearer {token}')
+    req.add_header('Content-Type', 'application/json')
+    req.add_header('User-Agent', 'AlphaClaw-FactHubSync/2.4')
+    req.get_method = lambda: 'DELETE'
+    kw = {'timeout': 30}
+    if _CTX:
+        kw['context'] = _CTX
+    try:
+        with urllib.request.urlopen(req, **kw) as r:
+            body = r.read()
+            return True, json.loads(body) if body else {}
     except urllib.error.HTTPError as e:
         body = e.read().decode('utf-8', errors='replace')[:300]
         return False, f"HTTP {e.code} | {body}"
@@ -124,6 +162,24 @@ def scan_local_files(local_root, filter_files=None):
             ).hexdigest()
             files[rel_path] = (abs_path, content_sha1, mtime, git_blob_sha)
     return files
+
+
+def list_local_paths(local_root):
+    """返回本地所有 .md 文件的相对路径集合（只遍历路径，不读文件内容）。
+
+    排除规则与 scan_local_files 保持一致（跳过点开头目录与 __pycache__）。
+    用途：本地删除检测——因为只看路径，不受增量 filter 影响，不会把
+    "因增量而未扫描" 的文件误判为 "已删除"。
+    """
+    paths = set()
+    for root, dirs, filenames in os.walk(local_root):
+        dirs[:] = [d for d in dirs if not d.startswith('.') and d != '__pycache__']
+        for fn in filenames:
+            if not fn.endswith('.md'):
+                continue
+            abs_path = os.path.join(root, fn)
+            paths.add(os.path.relpath(abs_path, local_root).replace(os.sep, '/'))
+    return paths
 
 
 def get_remote_tree(owner, repo, token, branch='main'):
@@ -284,9 +340,24 @@ def push_file(owner, repo, file_path, content_bytes, remote_blob_sha, token, bra
     return api_put(f'{base_url}/contents/{encoded_path}', token, payload)
 
 
-def main(local_root, owner, repo, token, branch='main', mode='sync', filter_files=None):
-    """双向同步主流程 v2.2 — .syncstate 远程变更哨兵 + Git blob SHA 对比 + log.md 优先裁定"""
-    print(f"=== Fact Hub Sync v2.2 ===")
+def delete_file(owner, repo, file_path, token, remote_blob_sha, branch='main'):
+    """删除远程文件。Contents API 要求提供该文件当前的 blob SHA。"""
+    if not remote_blob_sha:
+        return False, 'missing remote blob sha (refuse to delete without it)'
+    base_url = f'https://api.github.com/repos/{owner}/{repo}'
+    encoded_path = quote(file_path, safe='/')
+    payload = {
+        'message': f'[fact-hub-sync] Delete {file_path}',
+        'sha': remote_blob_sha,
+        'branch': branch
+    }
+    return api_delete(f'{base_url}/contents/{encoded_path}', token, payload)
+
+
+def main(local_root, owner, repo, token, branch='main', mode='sync', filter_files=None,
+         allow_delete=False):
+    """双向同步主流程 v2.4 — .syncstate 快照（远程变更哨兵 + 本地删除检测 + 冲突逐文件裁定）+ Git blob SHA 对比 + log.md 优先裁定"""
+    print(f"=== Fact Hub Sync v2.4 ===")
     print(f"Local: {local_root}")
     print(f"Remote: {owner}/{repo} ({branch})")
     print(f"Mode: {mode}")
@@ -347,10 +418,27 @@ def main(local_root, owner, repo, token, branch='main', mode='sync', filter_file
     local_files = scan_local_files(local_root, effective_filter)
     print(f"Local files scanned: {len(local_files)}")
 
+    # 6b. 本地删除检测 (v2.3)
+    #     只遍历路径清单（不读文件内容），因此不受增量 filter 影响，
+    #     不会把"因增量而未扫描"的文件误判为"已删除"。
+    #     判定条件：在 .syncstate 快照中 + 本地已不存在 + 远程仍存在。
+    remote_deleted_locally = []
+    if syncstate and 'file_blobs' in syncstate:
+        local_paths_now = list_local_paths(local_root)
+        remote_deleted_locally = sorted(
+            p for p in syncstate['file_blobs']
+            if p not in local_paths_now and p in remote_tree
+        )
+        if remote_deleted_locally:
+            print(f"Locally deleted (still on remote): {len(remote_deleted_locally)}")
+            for p in remote_deleted_locally[:10]:
+                print(f"  DELETED-LOCALLY: {p}")
+            if len(remote_deleted_locally) > 10:
+                print(f"  ... and {len(remote_deleted_locally) - 10} more")
+
     # 7. 对比（只做分类，不裁定方向）
     local_only = []
     remote_only = []
-    remote_deleted_locally = []
     conflict = []
     skipped = []
 
@@ -364,10 +452,22 @@ def main(local_root, owner, repo, token, branch='main', mode='sync', filter_file
         else:
             conflict.append(rel_path)
 
+    # 7b. 远程独有分类 (v2.3)
+    #     仅当本轮为全量扫描时，remote_tree 中不在本地的文件才算"远程独有"。
+    #     增量扫描时 local_files 是子集，若直接判断会把大量未纳入扫描的文件
+    #     误判为 remote-only 并重复拉回（覆盖本地未推送的编辑）。
+    #     增量模式下只有"不在快照中"的文件才是真正的新文件（快照中已有的
+    #     必定已由 effective_filter 覆盖扫描）。
+    snapshot_blobs = (syncstate or {}).get('file_blobs') or {}
+    incremental = effective_filter is not None
+    deleted_set = set(remote_deleted_locally)
     for path in remote_tree:
-        if path not in local_files:
-            remote_only.append(path)
-            print(f"  REMOTE: {path}")
+        if path in local_files or path in deleted_set:
+            continue
+        if incremental and path in snapshot_blobs:
+            continue
+        remote_only.append(path)
+        print(f"  REMOTE: {path}")
 
     # 8. log.md 优先裁定冲突方向
     pull_from_conflict = []
@@ -389,8 +489,22 @@ def main(local_root, owner, repo, token, branch='main', mode='sync', filter_file
             log_sha1_match = True
 
         if log_sha1_match:
-            print(f"  LOG: log.md identical → fast path, treating {len(conflict)} conflicts as skipped")
-            tie_conflict.extend(conflict)
+            # v2.4: log.md 一致时不再无差别跳过，改为逐文件用快照裁定——
+            #   快照 blob == 当前远程 blob → 该文件在上次同步时本地与远程一致、
+            #   且此后远程未变 → 本地是唯一修改方，可安全推送。
+            #   否则（远程也变过 / 快照缺失）→ 无法判定，保守跳过并在下方告警。
+            print(f"  LOG: log.md identical → per-file ruling against .syncstate snapshot")
+            for rel_path in conflict:
+                snap_blob = snapshot_blobs.get(rel_path)
+                if snap_blob and snap_blob == remote_tree.get(rel_path):
+                    push_from_conflict.append(rel_path)
+                    print(f"    CONFLICT -> PUSH: {rel_path} (remote unchanged since last sync)")
+                else:
+                    tie_conflict.append(rel_path)
+                    print(f"    CONFLICT -> SKIP: {rel_path} (cannot rule: remote also changed, or no snapshot)")
+            if tie_conflict:
+                print(f"  WARNING: {len(tie_conflict)} file(s) modified locally but NOT pushed "
+                      f"(log.md unchanged and remote state ambiguous) — update log.md, then re-run sync")
         elif local_log_time and remote_log_time:
             if remote_log_time > local_log_time:
                 print(f"  LOG: remote {remote_log_time.strftime('%Y-%m-%d %H:%M')} > local {local_log_time.strftime('%Y-%m-%d %H:%M')} → pull all conflicts")
@@ -434,8 +548,15 @@ def main(local_root, owner, repo, token, branch='main', mode='sync', filter_file
     print(f"PUSH: {len(local_only)} local-only + {len(push_from_conflict)} local-newer = {len(to_push)}")
     print(f"PULL: {len(remote_only)} remote-only + {len(pull_from_conflict)} remote-newer = {len(to_pull)}")
     if remote_deleted_locally:
-        print(f"DELETE: {len(remote_deleted_locally)} remote files locally deleted (use --allow-delete to remove from remote)")
-    print(f"SKIP: {len(skipped)} unchanged + {len(tie_conflict)} tie")
+        if mode == 'pull' or not allow_delete:
+            print(f"DELETE: {len(remote_deleted_locally)} remote file(s) locally deleted (pending; use --allow-delete)")
+        else:
+            print(f"DELETE: {len(remote_deleted_locally)} remote file(s) locally deleted (--allow-delete)")
+    if tie_conflict:
+        print(f"SKIP: {len(skipped)} unchanged + {len(tie_conflict)} tie "
+              f"(WARNING: {len(tie_conflict)} file(s) NOT pushed)")
+    else:
+        print(f"SKIP: {len(skipped)} unchanged + {len(tie_conflict)} tie")
     print()
 
     if mode == 'push':
@@ -474,9 +595,35 @@ def main(local_root, owner, repo, token, branch='main', mode='sync', filter_file
                 print(f"  FAIL: {rel_path} -> {result}")
                 push_fail.append((rel_path, result))
 
-    # 10. 更新 .syncstate（拉取后需要重新扫描以获取最新 blob SHA）
+    # 9b. 远程删除 (v2.3)
+    #     仅在非 pull 模式、且显式传入 --allow-delete 时执行；
+    #     否则只报告、不动远程（本地删除会保留，不会被拉回）。
+    delete_ok = 0
+    delete_fail = []
+    delete_target = 0
+    if remote_deleted_locally:
+        print()
+        if mode == 'pull':
+            print(f"--- DELETE: skipped ({len(remote_deleted_locally)} file(s); mode=pull never deletes remote) ---")
+        elif not allow_delete:
+            print(f"--- DELETE: {len(remote_deleted_locally)} file(s) locally deleted, left untouched on remote "
+                  f"(re-run with --allow-delete to remove them) ---")
+        else:
+            delete_target = len(remote_deleted_locally)
+            print(f"--- DELETE: {delete_target} files ---")
+            for rel_path in remote_deleted_locally:
+                remote_blob_sha = remote_tree.get(rel_path)
+                ok, err = delete_file(owner, repo, rel_path, token, remote_blob_sha, branch)
+                if ok:
+                    print(f"  OK: {rel_path} (deleted on remote)")
+                    delete_ok += 1
+                else:
+                    print(f"  FAIL: {rel_path} -> {err}")
+                    delete_fail.append((rel_path, err))
+
+    # 10. 更新 .syncstate（拉取/删除后需要重新扫描以获取最新 blob SHA）
     #     仅当有实际同步操作时才更新
-    if to_pull or to_push:
+    if to_pull or to_push or delete_ok:
         updated_local = scan_local_files(local_root, None)  # 全量重新扫描（确保拉取后的文件 hash 准确）
         if remote_tree_sha:
             save_syncstate(local_root, remote_tree_sha, updated_local)
@@ -489,12 +636,15 @@ def main(local_root, owner, repo, token, branch='main', mode='sync', filter_file
 
     # 11. 结果
     result = {
-        'success': len(pull_fail) == 0 and len(push_fail) == 0,
-        'message': f'Pull {pull_ok}/{len(to_pull)}, Push {push_ok}/{len(to_push)}',
+        'success': len(pull_fail) == 0 and len(push_fail) == 0 and len(delete_fail) == 0,
+        'message': f'Pull {pull_ok}/{len(to_pull)}, Push {push_ok}/{len(to_push)}, Delete {delete_ok}/{delete_target}',
         'stats': {
             'local_only': len(local_only),
             'remote_only': len(remote_only),
             'locally_deleted': len(remote_deleted_locally),
+            'deleted': delete_ok,
+            'delete_failed': len(delete_fail),
+            'allow_delete': bool(allow_delete),
             'log_ruled_pull': len(pull_from_conflict),
             'log_ruled_push': len(push_from_conflict),
             'log_ruled_tie': len(tie_conflict),
@@ -512,6 +662,10 @@ def main(local_root, owner, repo, token, branch='main', mode='sync', filter_file
         result['pull_failures'] = [{'path': p, 'error': e} for p, e in pull_fail]
     if push_fail:
         result['push_failures'] = [{'path': p, 'error': e} for p, e in push_fail]
+    if delete_fail:
+        result['delete_failures'] = [{'path': p, 'error': e} for p, e in delete_fail]
+    if tie_conflict:
+        result['not_pushed_log_unchanged'] = tie_conflict
 
     print()
     print(json.dumps(result, ensure_ascii=False))
@@ -520,7 +674,7 @@ def main(local_root, owner, repo, token, branch='main', mode='sync', filter_file
 
 if __name__ == '__main__':
     import argparse
-    parser = argparse.ArgumentParser(description='Fact Hub Sync - Bidirectional v2.2')
+    parser = argparse.ArgumentParser(description='Fact Hub Sync - Bidirectional v2.4')
     parser.add_argument('--local-root', required=True)
     parser.add_argument('--owner', required=True)
     parser.add_argument('--repo', required=True)
@@ -531,4 +685,5 @@ if __name__ == '__main__':
     parser.add_argument('--files', default=None, help='Comma-separated list of locally-changed file paths from log.md (optional; sync.py internally cross-checks with .syncstate for remote changes)')
     args = parser.parse_args()
     filter_files = [f.strip() for f in args.files.split(',') if f.strip()] if args.files else None
-    main(args.local_root, args.owner, args.repo, args.token, args.branch, args.mode, filter_files)
+    main(args.local_root, args.owner, args.repo, args.token, args.branch, args.mode, filter_files,
+         allow_delete=args.allow_delete)

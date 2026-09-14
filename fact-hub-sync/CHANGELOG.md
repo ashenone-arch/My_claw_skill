@@ -2,6 +2,117 @@
 
 > 版本历史记录。
 
+## v3.5 (2026-09-14)
+
+### 核心修复：log.md 一致时的"本地修改漏推"（自 v1.3 起潜伏）
+
+v1.3 引入的快速路径在**两边 log.md 字节级一致**时，把**全部冲突无差别跳过**
+（`tie_conflict.extend(conflict)`）。结合文件分类规则——只有"远程不存在"的文件才算
+`local_only`（无条件推送），**"修改已有文件"必然被归为 `conflict`**——后果是：
+
+> 任何**未伴随 log.md 更新**的本地修改都不会被推送，且只要 log.md 保持一致就不会自动补推。
+
+实际表现：修改了已存在的 KB 文件但没写日志 → 同步输出恒为 `treating N conflicts as skipped`、
+`PUSH 0`。实测事故：目录合并改了 4 个文件未写日志 → 首轮同步只删除了远程副本、合并内容未推送。
+
+对称地，**未写日志的远程修改也不会被拉取**。
+
+### 修复内容
+
+- **log.md 一致时改为逐文件裁定**（不再无差别跳过）：用 `.syncstate` 快照与该文件当前
+  远程 blob 比较——
+  - 快照 blob == 当前远程 blob → 该文件在上次同步时本地与远程一致、且此后远程未变
+    → **本地是唯一修改方 → 推送**
+  - 否则（远程也变过 / 无快照）→ 无法判定 → 保守跳过
+- **显式告警**：逐文件打印 `CONFLICT -> PUSH/SKIP` 原因；存在跳过项时追加
+  `WARNING: N file(s) modified locally but NOT pushed (log.md unchanged and remote state ambiguous)
+  — update log.md, then re-run sync`
+- **SUMMARY 行**在存在跳过项时标注 `(WARNING: N file(s) NOT pushed)`
+- **结果 JSON** 新增 `not_pushed_log_unchanged`（文件清单），使漏推可被程序化发现
+
+### 为什么判据成立
+
+`.syncstate` 记录的是上次同步时本地的 blob。若它与**当前远程** blob 相等，说明该文件在上次
+同步时本地与远程一致、且此后远程没动过 → 本地改动可安全推送。若不等，可能是远程也变了、
+也可能是此前被跳过的本地改动 → 无法判定，故保守跳过。该判据**不依赖 mtime**，与 v1.3 引入
+快速路径的初衷（规避文件时间戳不可靠）不冲突。
+
+### Changed
+
+- **sync.py v2.3 → v2.4**：docstring / print / argparse / User-Agent 共 7 处版本号统一
+- **SKILL.md v3.4 → v3.5**：核心机制与"增量原理"补充冲突逐文件裁定说明；踩坑日志新增 1 条
+- **CHANGELOG.md**：新增 v3.5 条目
+
+### 验证
+
+- 语法编译通过；`--help` 显示 v2.4；7 处版本号一致
+- 复现场景实测：对已存在文件追加 1 字节且**不写 log.md** → `LOG: log.md identical → per-file
+  ruling against .syncstate snapshot` → `CONFLICT -> PUSH (remote unchanged since last sync)`
+  → `Push 1/1`（修复前该场景恒为 PUSH 0）
+- 还原测试：截断回原字节数后再次同步 → 再次推送还原；最终幂等同步 149 files 全 skip、
+  本地与远程内容一致
+
+---
+
+## v3.4 (2026-09-14)
+
+### 核心修复：删除检测失效（自 v2.0 起潜伏）
+
+v2.0 条目声称新增"删除检测（安全保护）"，但该功能**从未真正落地**：`remote_deleted_locally`
+只被初始化、**全文件 0 处 `.append` 赋值**，DELETE 分支（line 436-437、509-510）为死代码。后果：
+
+1. `--allow-delete` 是**空操作**——传了也不会删除远程任何文件
+2. "远程有、本地已删除"的文件被归入 `remote_only`（line 369）→ `to_pull`（line 431）
+   → 被下载回本地（line 449），使**本地删除永远无法生效**
+
+实际表现：合并/删除重复目录后，每次 `--mode sync` 都把目录重建回来。
+
+### 修复内容
+
+- **新增 `list_local_paths(local_root)`**：只遍历 `.md` 路径清单、不读文件内容；
+  因不看内容，**不受增量 filter 影响**，不会把"因增量而未扫描"的文件误判为"已删除"
+- **本地删除检测（步骤 6b）**：判定条件 = 在 `.syncstate` 快照 `file_blobs` 中
+  + 本地已不存在 + 远程仍存在
+- **从 `remote_only` 中排除**：被判为本地删除的文件不再被拉回
+- **新增 `api_delete()` / `delete_file()`**：Contents API DELETE（需提供文件当前 blob SHA；
+  缺失 SHA 时拒绝删除）
+- **新增远程删除步骤（9b）**：仅在非 `pull` 模式且显式传 `--allow-delete` 时执行；
+  否则只报告、不动远程
+- **`main()` 新增 `allow_delete` 参数**，CLI `--allow-delete` 透传
+- **结果 JSON 扩展**：新增 `deleted` / `delete_failed` / `allow_delete` 统计与
+  `delete_failures` 列表；`success` 纳入删除失败判定；`message` 增加 `Delete x/y`
+- **`.syncstate` 更新条件**补充 `delete_ok`（删除后需重建快照）
+
+### 附带修复：增量模式重复拉取（自 v2.2 起潜伏）
+
+增量扫描时 `local_files` 只是子集，却仍用 `path not in local_files` 判定"远程独有"，
+导致**所有未纳入扫描的远程文件被误判为 remote-only 并重复拉回**——在多终端场景下
+（远端变更触发 `effective_filter`）会覆盖本地尚未推送的编辑。
+
+修复：增量模式下只有"不在快照中"的远程文件才算新文件（快照中已有的一定会被
+`effective_filter` 覆盖扫描，无需重复拉取）。
+
+### Changed
+
+- **sync.py v2.2 → v2.3**：docstring / print / argparse / User-Agent 共 6 处版本号统一
+- **SKILL.md v3.3 → v3.4**：
+  - 核心机制与参数说明补上 `--allow-delete` 的语义（原文档遗漏该参数）
+  - "增量原理"补充"同一份快照同时用于本地删除检测"
+  - "角色"章节新增**规则适用范围**说明：操作员约束适用于执行同步任务；
+    用户要求修改 skill 本身属维护范畴，不在该约束内
+  - 踩坑日志新增 2 条（删除被静默拉回、增量模式重复拉取）
+- **CHANGELOG.md**：新增 v3.4 条目
+
+### Rationale
+
+- 「本地删除」必须以**同步状态快照**为基准判定，而不是以"本地是否扫描到"为基准——
+  后者在增量模式下会把"未扫描"与"已删除"混为一谈
+- 反向同理：被判为"本地删除"的文件必须从 `remote_only` 中**先行剔除**，
+  否则删除保护与拉取逻辑互相抵消
+- 删除远程属破坏性操作，保持"默认不删、显式授权才删"的安全姿态
+
+---
+
 ## v3.3 (2026-06-24)
 
 ### 核心修复：多终端并行同步漏同步（致命缺陷）
